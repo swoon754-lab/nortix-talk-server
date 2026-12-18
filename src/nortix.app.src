@@ -1,0 +1,7 @@
+{application, nortix,
+ [{description, "Nortix Talk central server"},
+  {vsn, "1.0.0"},
+  {modules, []},
+  {registered, [nortix_hub, nortix_sup]},
+  {applications, [kernel, stdlib, crypto, public_key, ssl, inets]},
+  {mod, {nortix_app, []}}]}.

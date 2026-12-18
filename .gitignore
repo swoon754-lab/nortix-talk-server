@@ -1,0 +1,13 @@
+_build/
+ebin/
+deps/
+*.beam
+erl_crash.dump
+*.log
+nortix.json
+data/
+*.db
+*.pem
+*.key
+.env
+.env.*

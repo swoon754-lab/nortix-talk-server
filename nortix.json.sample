@@ -1,0 +1,12 @@
+{
+  "listen_port": 8443,
+  "data_dir": "/var/db/nortix",
+  "smtp_host": "smtp-relay.brevo.com",
+  "smtp_port": 587,
+  "smtp_user": "your-login-from-the-mail-service",
+  "smtp_pass": "your-smtp-key",
+  "smtp_from": "no-reply@your-domain.com",
+  "log_codes": false,
+  "ip_limit_mult": 1,
+  "mail_limit": 5
+}
