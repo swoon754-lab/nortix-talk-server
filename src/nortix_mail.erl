@@ -21,7 +21,8 @@ tls_opts(Host) ->
          {customize_hostname_check, [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]},
          {active, false}, {packet, line}]
     catch _:_ ->
-        [{verify, verify_none}, {server_name_indication, Host}, {active, false}, {packet, line}]
+        %% no trusted CA list: do NOT fall back to verify_none (SMTP login + e-mail codes would be open to a man in the middle)
+        erlang:error(no_cacerts)
     end.
 
 smtp(Host, Port, To, Code) ->
