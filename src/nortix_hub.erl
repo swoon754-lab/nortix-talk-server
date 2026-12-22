@@ -4,7 +4,7 @@
 -export([start_link/0, init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -export([online_add/2, online_del/2, online_pids/1, kick_all/2,
          tok_add/2, tok_del/2, kick_tok/1, push_user/2,
-         flow_new/1, flow_check/3, allow/3,
+         flow_new/1, flow_check/3, flow_peek/2, flow_bump/1, flow_del/1, allow/3,
          devreq_put/3, devreq_get/2, devreq_list/1, devreq_del/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -82,6 +82,29 @@ flow_check(Id, Kind, Code) ->
             end;
         _ -> {error, <<"expired">>}
     end.
+
+%% Read a flow without consuming it. Used to verify the account signature before the code is checked.
+flow_peek(Id, Kind) ->
+    Now = nortix_util:now_s(),
+    case ets:lookup(nortix_flows, Id) of
+        [{_, #{kind := Kind, exp := Exp} = F}] when Exp > Now -> {ok, F};
+        _ -> {error, <<"expired">>}
+    end.
+
+%% Count a failed signature attempt against the same 5-try limit as a wrong code.
+flow_bump(Id) ->
+    Now = nortix_util:now_s(),
+    case ets:lookup(nortix_flows, Id) of
+        [{_, #{exp := Exp, tries := T} = F}] when Exp > Now ->
+            case T + 1 > 5 of
+                true -> ets:delete(nortix_flows, Id);
+                false -> ets:insert(nortix_flows, {Id, F#{tries := T + 1}})
+            end;
+        _ -> ok
+    end,
+    ok.
+
+flow_del(Id) -> ets:delete(nortix_flows, Id), ok.
 
 %% sliding-window limiter: at most Max events per Win seconds for Key
 allow(Key, Max, Win) ->

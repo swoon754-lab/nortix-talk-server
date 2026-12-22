@@ -2,11 +2,14 @@
 -module(nortix_db).
 -include("nortix.hrl").
 -export([init/0, user_by_phone/1, user_by_id/1, create_user/1, update_card/5, set_fails/3, set_pw/3, delete_user/1,
+         recovery_by_lookup/1, recovery_by_account/1, put_recovery/4, put_recovery_sec/5, put_recovery_sec/6, delete_recovery/1,
+         acct_sec/1, ensure_acct_sec/2, consume_backup/2,
+         twofa_enabled/1, set_twofa_off/2, cancel_twofa_off/1, apply_twofa_off/1, twofa_off_state/1,
          new_session/2, new_session_ex/3, session_user/1, session_info/1, sess_id_of/1,
          del_session/1, del_other_sessions/2, end_other_sessions/2, sess_list/2, sess_del_by_id/3,
          device_by_id/1, devices_of/1, add_device/1, del_device/1,
          bind_session/2, session_dev/1,
-         alert_add/6, alerts_unacked/1, alert_ack/2,
+         alert_add/3, alerts_unacked/1, alert_ack/2,
          enqueue/2, pending/3, ack/2, board_put/2, board_get/2, lookup_phones/1,
          put_blob/3, init_blob/3, put_blob_chunk/4, stat_blob/1, get_blob/1, get_blob_chunk/3,
          put_backup/2, get_backup/1, purge/0]).
@@ -36,9 +39,13 @@ init() ->
     mk(counter,     record_info(fields, counter),     []),
     mk(sess_meta,   record_info(fields, sess_meta),   []),
     mk(login_alert, record_info(fields, login_alert), [uid]),
+    mk(recovery,    record_info(fields, recovery),    [lookup_hash]),
+    mk(acct_sec,    record_info(fields, acct_sec),    []),
+    mk(twofa_off,   record_info(fields, twofa_off),   []),
     ok = mnesia:wait_for_tables(
         [user, session, device, sdev, queue, board, blob, counter,
-         sess_meta, login_alert], 60000).
+         sess_meta, login_alert, recovery, acct_sec, twofa_off], 60000),
+    scrub_sensitive().
 
 mk(Name, Fields, Idx) ->
     case mnesia:create_table(Name, [{attributes, Fields}, {disc_copies, [node()]}, {type, set}, {index, Idx}]) of
@@ -48,6 +55,14 @@ mk(Name, Fields, Idx) ->
     end.
 
 now_s() -> nortix_util:now_s().
+
+%% Older releases persisted peer IP / GeoIP metadata. Clear it from existing rows; new rows never store it.
+scrub_sensitive() ->
+    lists:foreach(fun(M) -> ok = mnesia:dirty_write(M#sess_meta{ip = <<>>, city = <<>>, country = <<>>}) end,
+                  mnesia:dirty_match_object(#sess_meta{_ = '_'})),
+    lists:foreach(fun(A) -> ok = mnesia:dirty_write(A#login_alert{city = <<>>, country = <<>>, ip_mask = <<>>}) end,
+                  mnesia:dirty_match_object(#login_alert{_ = '_'})),
+    ok.
 
 %% ---------- users ----------
 user_by_phone(H) ->
@@ -74,7 +89,177 @@ update_card(Id, Dh, Dt, Name, Discover) ->
 set_fails(Id, Fails, Lock) -> upd(Id, fun(U) -> U#user{fails = Fails, lock_until = Lock} end).
 set_pw(Id, Hash, Salt) -> upd(Id, fun(U) -> U#user{pw_hash = Hash, salt = Salt} end).
 
+%% ---------- recovery phrase records / account security ----------
+recovery_by_lookup(LookupHash) ->
+    case mnesia:dirty_index_read(recovery, LookupHash, #recovery.lookup_hash) of
+        [R | _] -> R;
+        [] -> none
+    end.
+
+recovery_by_account(Uid) ->
+    case mnesia:dirty_read(recovery, Uid) of
+        [R] -> R;
+        [] -> none
+    end.
+
+put_recovery(Uid, LookupHash, Blob, Version) when is_integer(Version), Version >= 1 ->
+    F = fun() ->
+            Existing = case mnesia:read(recovery, Uid) of
+                [R] -> R;
+                [] -> none
+            end,
+            case Existing of
+                #recovery{version = Old} when Version =< Old ->
+                    mnesia:abort(version);
+                _ -> ok
+            end,
+            case mnesia:index_read(recovery, LookupHash, #recovery.lookup_hash) of
+                [] -> ok;
+                [#recovery{account_id = Uid}] -> ok;
+                _ -> mnesia:abort(lookup)
+            end,
+            mnesia:write(#recovery{account_id = Uid, lookup_hash = LookupHash,
+                                   blob = Blob, version = Version, updated = now_s()}),
+            ok
+        end,
+    case mnesia:transaction(F) of
+        {atomic, ok} -> ok;
+        {aborted, R} -> {error, R}
+    end;
+put_recovery(_, _, _, _) -> {error, version}.
+
+%% Atomic recovery upload + first-time 2FA state. Returns new backup codes only once.
+put_recovery_sec(Uid, LookupHash, Blob, Version, Email) ->
+    put_recovery_sec(Uid, LookupHash, Blob, Version, Email, false).
+
+%% Regen = true: when the 2FA state already exists, replace the backup codes and return the new ones.
+put_recovery_sec(Uid, LookupHash, Blob, Version, Email, Regen) when is_integer(Version), Version >= 1 ->
+    try nortix_sec:encrypt_email(Email) of
+        Ct ->
+            {Codes, Hashes} = nortix_sec:new_backup_codes(),
+            F = fun() ->
+                    NewCodes = case mnesia:read(acct_sec, Uid) of
+                        [] ->
+                            mnesia:write(#acct_sec{uid = Uid, email_ct = Ct, twofa = true,
+                                                   backup_codes = Hashes, updated = now_s()}),
+                            Codes;
+                        [S] when Regen ->
+                            mnesia:write(S#acct_sec{backup_codes = Hashes, updated = now_s()}),
+                            Codes;
+                        [_] -> []
+                    end,
+                    case mnesia:read(recovery, Uid) of
+                        [#recovery{version = Old}] when Version =< Old -> mnesia:abort(version);
+                        _ -> ok
+                    end,
+                    case mnesia:index_read(recovery, LookupHash, #recovery.lookup_hash) of
+                        [] -> ok;
+                        [#recovery{account_id = Uid}] -> ok;
+                        _ -> mnesia:abort(lookup)
+                    end,
+                    mnesia:write(#recovery{account_id = Uid, lookup_hash = LookupHash,
+                                           blob = Blob, version = Version, updated = now_s()}),
+                    {ok, NewCodes}
+                end,
+            case mnesia:transaction(F) of
+                {atomic, {ok, NewCodes}} -> {ok, NewCodes};
+                {aborted, R} -> {error, R}
+            end
+    catch _:_ -> {error, email_key} end;
+put_recovery_sec(_, _, _, _, _, _) -> {error, version}.
+
+delete_recovery(Uid) ->
+    mnesia:dirty_delete(recovery, Uid),
+    cancel_twofa_off(Uid),
+    ok.
+
+acct_sec(Uid) ->
+    case mnesia:dirty_read(acct_sec, Uid) of
+        [S] -> S;
+        [] -> #acct_sec{uid = Uid}
+    end.
+
+%% Creates the 2FA state on first recovery upload and returns the one-time backup codes.
+ensure_acct_sec(Uid, Email) ->
+    F = fun() ->
+            case mnesia:read(acct_sec, Uid) of
+                [S] -> {existing, S, []};
+                [] ->
+                    Ct = nortix_sec:encrypt_email(Email),
+                    {Codes, Hashes} = nortix_sec:new_backup_codes(),
+                    S = #acct_sec{uid = Uid, email_ct = Ct, twofa = true,
+                                  backup_codes = Hashes, updated = now_s()},
+                    mnesia:write(S),
+                    {new, S, Codes}
+            end
+        end,
+    case mnesia:transaction(F) of
+        {atomic, {new, _S, Codes}} -> {new, Codes};
+        {atomic, {existing, _S, []}} -> {existing, []};
+        {aborted, _} -> {error, acct_sec}
+    end.
+
+consume_backup(Uid, Code) ->
+    F = fun() ->
+            case mnesia:read(acct_sec, Uid) of
+                [#acct_sec{backup_codes = Hs} = S] ->
+                    case nortix_sec:verify_backup(Code, Hs) of
+                        {true, Rest} ->
+                            mnesia:write(S#acct_sec{backup_codes = Rest, updated = now_s()}),
+                            true;
+                        false -> false
+                    end;
+                [] -> false
+            end
+        end,
+    case mnesia:transaction(F) of
+        {atomic, true} -> true;
+        _ -> false
+    end.
+
+twofa_enabled(Uid) ->
+    case mnesia:dirty_read(acct_sec, Uid) of
+        [#acct_sec{twofa = T}] -> T;
+        [] -> true
+    end.
+
+set_twofa_off(Uid, Deadline) ->
+    mnesia:dirty_write(#twofa_off{uid = Uid, deadline = Deadline, requested = now_s()}),
+    ok.
+
+cancel_twofa_off(Uid) ->
+    mnesia:dirty_delete(twofa_off, Uid),
+    ok.
+
+twofa_off_state(Uid) ->
+    case mnesia:dirty_read(twofa_off, Uid) of
+        [#twofa_off{deadline = D}] when D > 0 -> {pending, D};
+        _ -> none
+    end.
+
+%% Called lazily; turns twofa off when the 7-day deadline has passed.
+apply_twofa_off(Uid) ->
+    Now = now_s(),
+    F = fun() ->
+            case mnesia:read(twofa_off, Uid) of
+                [#twofa_off{deadline = D}] when D > 0, D =< Now ->
+                    case mnesia:read(acct_sec, Uid) of
+                        [S] -> mnesia:write(S#acct_sec{twofa = false, updated = Now});
+                        [] -> ok
+                    end,
+                    mnesia:delete({twofa_off, Uid}),
+                    applied;
+                [#twofa_off{deadline = D}] when D > 0 -> {pending, D};
+                _ -> none
+            end
+        end,
+    case mnesia:transaction(F) of
+        {atomic, R} -> R;
+        _ -> none
+    end.
+
 delete_user(Id) ->
+    mnesia:dirty_delete(twofa_off, Id),
     [del_device(D#device.id) || D <- mnesia:dirty_index_read(device, Id, #device.uid)],
     [begin mnesia:dirty_delete(session, S#session.tok), mnesia:dirty_delete(sess_meta, S#session.tok) end
      || S <- mnesia:dirty_index_read(session, Id, #session.uid)],
@@ -83,6 +268,8 @@ delete_user(Id) ->
     [begin file:delete(blob_path(B#blob.id)), mnesia:dirty_delete(blob, B#blob.id) end
      || B <- mnesia:dirty_index_read(blob, Id, #blob.owner)],
     file:delete(backup_path(Id)),
+    mnesia:dirty_delete(recovery, Id),
+    mnesia:dirty_delete(acct_sec, Id),
     mnesia:dirty_delete(user, Id),
     ok.
 
@@ -102,9 +289,6 @@ new_session_ex(Uid, Dev, Meta) ->
     SM = #sess_meta{
         tok = TH,
         kind = maps:get(kind, Meta, <<"app">>),
-        ip = maps:get(ip, Meta, <<>>),
-        city = maps:get(city, Meta, <<>>),
-        country = maps:get(country, Meta, <<>>),
         did = maps:get(did, Meta, <<>>)
     },
     ok = mnesia:dirty_write(SM),
@@ -187,9 +371,9 @@ sess_list(Uid, CurTok) ->
               id => sess_id(TH),
               device => Dev,
               kind => Meta#sess_meta.kind,
-              city => Meta#sess_meta.city,
-              country => Meta#sess_meta.country,
-              ip => nortix_geo:mask_ip(Meta#sess_meta.ip),
+              city => <<>>,
+              country => <<>>,
+              ip => <<>>,
               created => Cr * 1000,
               last => La * 1000,
               did => Did,
@@ -252,13 +436,12 @@ session_dev(Tok) when is_binary(Tok) ->
 session_dev(_) -> undefined.
 
 %% ---------- login alerts (MainActivity top banner like Telegram) ----------
-alert_add(Uid, Dev, City, Country, IpMask, SessTok) ->
+alert_add(Uid, Dev, SessTok) ->
     Id = nortix_util:rand_hex(12),
     Sid = sess_id_of(SessTok),
     Rec = #login_alert{
         id = Id, uid = Uid, ts = now_s(),
-        device = Dev, city = City, country = Country,
-        ip_mask = IpMask, sess_id = Sid, ack = false
+        device = Dev, sess_id = Sid, ack = false
     },
     ok = mnesia:dirty_write(Rec),
     %% keep only newest 20 alerts per user
@@ -270,8 +453,8 @@ alert_add(Uid, Dev, City, Country, IpMask, SessTok) ->
     end,
     alert_to_map(Rec).
 
-alert_to_map(#login_alert{id = Id, ts = Ts, device = Dev, city = City, country = Co, ip_mask = IpM, sess_id = Sid}) ->
-    #{id => Id, ts => Ts * 1000, device => Dev, city => City, country => Co, ip => IpM, sess_id => Sid}.
+alert_to_map(#login_alert{id = Id, ts = Ts, device = Dev, sess_id = Sid}) ->
+    #{id => Id, ts => Ts * 1000, device => Dev, sess_id => Sid}.
 
 alerts_unacked(Uid) ->
     Now = now_s(),

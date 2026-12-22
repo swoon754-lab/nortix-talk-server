@@ -1,6 +1,8 @@
 -module(nortix_util).
 -include_lib("public_key/include/public_key.hrl").
--export([rand_hex/1, sha256_hex/1, phone_hash/1, email_hash/1, hash_pw/2, eq/2, b64u/1, parse_sp/1,
+-export([rand_hex/1, sha256_hex/1, phone_hash/1, email_hash/1, recovery_lookup_hash/1,
+         rec_put_msg/5, rec_finish_msg/2, rec_del_msg/2,
+         hash_pw/2, eq/2, b64u/1, parse_sp/1,
          id_of_sp/1, verify_sig/3, code6/0, now_s/0, is_hex/2, valid_email/1, mask_email/1,
          lower/1, trim/1, cut/2]).
 
@@ -14,6 +16,14 @@ phone_hash(Phone) -> sha256_hex(<<"nx-phone|", Phone/binary>>).
 %% The account is identified by its e-mail address. The same SHA-256 is computed by the app (Auth.emailHash),
 %% so people can find each other by e-mail without the server ever receiving a plain address list.
 email_hash(Email) -> sha256_hex(<<"nx-email|", Email/binary>>).
+%% The server only stores the hash of the phrase-derived lookup token.
+recovery_lookup_hash(Lookup) -> sha256_hex(<<"nx-rec-lookup|", Lookup/binary>>).
+
+rec_put_msg(Uid, Version, Lookup, BlobHash, Ts) ->
+    <<"nx-rec-put|", Uid/binary, "|", (integer_to_binary(Version))/binary, "|",
+      Lookup/binary, "|", BlobHash/binary, "|", (integer_to_binary(Ts))/binary>>.
+rec_finish_msg(Uid, Nonce) -> <<"nx-rec|", Uid/binary, "|", Nonce/binary>>.
+rec_del_msg(Uid, Nonce) -> <<"nx-rec-del|", Uid/binary, "|", Nonce/binary>>.
 
 hash_pw(Pwk, Salt) -> crypto:pbkdf2_hmac(sha256, Pwk, Salt, 120000, 32).
 

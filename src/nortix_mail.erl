@@ -5,7 +5,7 @@ send(To, Code) ->
     case nortix_cfg:get(<<"smtp_host">>, <<>>) of
         <<>> ->
             case nortix_cfg:get(<<"log_codes">>, false) of
-                true -> logger:warning("[mail disabled] code for ~s: ~s", [To, Code]), ok;
+                true -> logger:warning("[mail disabled] verification code not logged"), ok;
                 _ -> {error, no_smtp}
             end;
         Host ->
